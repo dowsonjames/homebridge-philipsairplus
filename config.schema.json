@@ -13,8 +13,8 @@
         "title": "State refresh interval (seconds)",
         "description": "How often to re-read the fan's state, so changes made with its own buttons show up in HomeKit. Changes made in HomeKit are confirmed within a few seconds either way.",
         "type": "integer",
-        "default": 10,
-        "minimum": 5,
+        "default": 30,
+        "minimum": 30,
         "maximum": 300
       },
       "userId": { "title": "User ID", "type": "string", "required": true },

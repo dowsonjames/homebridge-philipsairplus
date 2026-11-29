@@ -99,3 +99,15 @@ test('a stale echo after turning off does not flip HomeKit back on', async () =>
   p.fan.update({ [POWER]: 1 }); // later turned on with the fan's own button
   assert.equal(p.active.value, 1);
 });
+
+test('an offline fan reads as No Response and rejects commands until it reconnects', async () => {
+  p.fan.update({ ConnectType: 'Offline', [POWER]: 1 });
+  await assert.rejects(async () => p.active.handleGetRequest(), (e) => e === hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+  await assert.rejects(async () => p.active.handleSetRequest(1));
+  await assert.rejects(async () => p.speed.handleSetRequest(66));
+  assert.deepEqual(p.fan.conn.sent, []);
+  p.fan.update({ ConnectType: 'Online', [POWER]: 1, [LEVEL]: 2, [MODE]: 2 });
+  assert.equal(await p.active.handleGetRequest(), 1);
+  await p.active.handleSetRequest(0);
+  assert.deepEqual(p.fan.conn.sent, [{ [POWER]: 0 }]);
+});

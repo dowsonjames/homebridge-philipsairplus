@@ -15,7 +15,7 @@ Each fan shows up as:
 - a **Natural Breeze** switch
 - an **Oscillate** switch (the Home app hides the fan's built-in oscillation control, so it gets its own tile)
 
-Changes made in the Home app are confirmed within a few seconds. Changes made with the fan's own buttons show up at the next state refresh, which is every 10 seconds by default.
+Changes made in the Home app are confirmed within a few seconds. Changes made with the fan's own buttons show up at the next state refresh, which is every 30 seconds by default.
 
 ## Setup
 
@@ -45,7 +45,7 @@ Run `npx philips-air-fan-setup /path/to/philips-air.apk` and follow the prompts.
 
 | Option | Default | Description |
 |---|---|---|
-| `refreshSeconds` | `10` | How often to re-read the fan's state, from 5 to 300 seconds. |
+| `refreshSeconds` | `30` | How often to re-read the fan's state, from 30 to 300 seconds. Philips rate-limits faster polling. |
 | `ignore` | `[]` | Device IDs to hide from HomeKit. The settings screen manages this for you. |
 
 ## Known limitations

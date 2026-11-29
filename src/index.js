@@ -32,6 +32,9 @@ function confirms(key, written, reported) {
 }
 // How long a value we just wrote wins over a contradicting reported value, while the fan catches up.
 const PENDING_MS = 10_000;
+// Philips answers polling faster than this with 429 TOO_MANY_REQUESTS.
+const MIN_REFRESH_SECONDS = 30;
+const DEFAULT_REFRESH_SECONDS = 30;
 
 module.exports = (api) => api.registerPlatform(PLUGIN_NAME, PLATFORM_NAME, PhilipsAirPlusPlatform);
 
@@ -85,7 +88,8 @@ class PhilipsAirPlusPlatform {
       }
       accessory.context.deviceId = id;
       this.log.info(`Found ${info.name || id} (${info.modelid || 'unknown model'}, ${info.is_online ? 'online' : 'offline'})`);
-      const conn = new DeviceConnection(this.cloud, id, this.log, this.config.refreshSeconds || 10);
+      const refresh = Math.max(MIN_REFRESH_SECONDS, Number(this.config.refreshSeconds) || DEFAULT_REFRESH_SECONDS);
+      const conn = new DeviceConnection(this.cloud, id, this.log, refresh);
       this.fans.push(new FanAccessory(this, accessory, conn, info));
       conn.connect();
     }
@@ -105,6 +109,11 @@ class FanAccessory {
     this.state = {};
     this.pending = {};
     this.lastLevel = 1;
+    this.name = info.name || conn.deviceId;
+    // Whether the fan itself is connected to the Philips cloud. The deviceList flag seeds it;
+    // the shadow's ConnectType keeps it current.
+    this.online = info.is_online !== false;
+    if (!this.online) this.log.warn(`${this.name} is offline: it isn't connected to the Philips cloud. Check it's powered and on Wi-Fi (the Philips Air+ app should show it online).`);
 
     accessory.getService(Service.AccessoryInformation)
       .setCharacteristic(Characteristic.Manufacturer, 'Philips')
@@ -115,12 +124,13 @@ class FanAccessory {
     const fan = accessory.getService(Service.Fanv2) || accessory.addService(Service.Fanv2, accessory.displayName);
     this.fan = fan;
     fan.getCharacteristic(Characteristic.Active)
-      .onGet(() => this.isOn() ? 1 : 0)
+      .onGet(() => this.read(() => this.isOn() ? 1 : 0))
       .onSet((v) => this.send(v ? { [D.POWER]: 1 } : { [D.POWER]: 0 }));
     fan.getCharacteristic(Characteristic.RotationSpeed)
       .setProps({ minValue: 0, maxValue: 3 * SPEED_STEP, minStep: SPEED_STEP })
-      .onGet(() => this.isOn() ? this.level() * SPEED_STEP : 0)
+      .onGet(() => this.read(() => this.isOn() ? this.level() * SPEED_STEP : 0))
       .onSet((v) => {
+        if (!this.online) throw this.noResponse();
         const level = Math.max(0, Math.min(3, Math.round(v / SPEED_STEP)));
         clearTimeout(this.speedTimer);
         this.speedTimer = setTimeout(() => {
@@ -130,7 +140,7 @@ class FanAccessory {
         }, SPEED_DEBOUNCE_MS);
       });
     fan.getCharacteristic(Characteristic.SwingMode)
-      .onGet(() => this.oscillating() ? 1 : 0)
+      .onGet(() => this.read(() => this.oscillating() ? 1 : 0))
       .onSet((v) => this.send({ [D.OSCILLATE]: v ? OSC_ON_WRITE : 0 }));
 
     // A named Switch tile on the fan accessory. Subtype keys keep each service stable across restarts.
@@ -147,7 +157,7 @@ class FanAccessory {
     ].map((p) => {
       const svc = addSwitch(p.key, p.name);
       svc.getCharacteristic(Characteristic.On)
-        .onGet(() => this.isOn() && this.mode() === p.mode)
+        .onGet(() => this.read(() => this.isOn() && this.mode() === p.mode))
         // Turning a preset off drops back to manual mode at the last manual speed.
         .onSet((v) => this.send(v ? { [D.POWER]: 1, [D.MODE]: p.mode } : { [D.MODE]: this.lastLevel, [D.LEVEL]: this.lastLevel }));
       return { ...p, svc };
@@ -156,10 +166,25 @@ class FanAccessory {
     // The Home app tucks Fanv2 SwingMode away (or hides it), so oscillation also gets its own tile.
     this.oscillateSwitch = addSwitch('oscillate', 'Oscillate');
     this.oscillateSwitch.getCharacteristic(Characteristic.On)
-      .onGet(() => this.oscillating())
+      .onGet(() => this.read(() => this.oscillating()))
       .onSet((v) => this.send({ [D.OSCILLATE]: v ? OSC_ON_WRITE : 0 }));
 
     conn.on('reported', (r) => this.update(r));
+  }
+
+  noResponse() { return new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE); }
+
+  // While the fan is offline, reads fail so the Home app shows No Response instead of a stale state.
+  read(get) {
+    if (!this.online) throw this.noResponse();
+    return get();
+  }
+
+  setOnline(online) {
+    if (online === this.online) return;
+    this.online = online;
+    if (online) this.log.info(`${this.name} is back online`);
+    else this.log.warn(`${this.name} went offline: it isn't connected to the Philips cloud. Check it's powered and on Wi-Fi.`);
   }
 
   isOn() { return Number(this.state[D.POWER]) === 1; }
@@ -168,6 +193,10 @@ class FanAccessory {
   oscillating() { return Number(this.state[D.OSCILLATE]) !== 0 && this.state[D.OSCILLATE] !== undefined; }
 
   async send(desired) {
+    if (!this.online) {
+      this.log.error(`${this.name} is offline, so the command was not sent`);
+      throw this.noResponse();
+    }
     try {
       await this.conn.setDesired(desired);
       Object.assign(this.state, desired); // optimistic; the device echoes its reported state shortly after
@@ -175,7 +204,7 @@ class FanAccessory {
       for (const [k, v] of Object.entries(desired)) this.pending[k] = { v, until };
     } catch (e) {
       this.log.error(`${this.conn.deviceId}: ${e.message}`);
-      throw new this.hap.HapStatusError(this.hap.HAPStatus.SERVICE_COMMUNICATION_FAILURE);
+      throw this.noResponse();
     }
   }
 
@@ -183,6 +212,13 @@ class FanAccessory {
     // The shadow echoes the old reported state right after a write; don't let that flip HomeKit back.
     const now = Date.now();
     reported = { ...reported };
+    if (reported.ConnectType) this.setOnline(reported.ConnectType !== 'Offline');
+    if (!this.online) {
+      // Push the error to HomeKit so open Home app views flip to No Response too.
+      const err = this.noResponse();
+      this.fan.updateCharacteristic(this.C.Active, err);
+      return;
+    }
     for (const [k, p] of Object.entries(this.pending)) {
       if (!(k in reported)) continue;
       if (confirms(k, p.v, reported[k]) || now > p.until) delete this.pending[k];
